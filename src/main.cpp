@@ -30,11 +30,22 @@ struct Entity { float x, y; bool active; };
 Entity shots[MAX_SHOTS], enemies[MAX_ENEMIES];
 enum class State { Title, Playing, Paused, GameOver };
 State state = State::Title;
+enum class Game { Shooter, Snake };
+Game selectedGame = Game::Shooter;
 float playerX = 240, playerY = 260;
 int centerX = 2048, centerY = 2048, lives = 3, score = 0;
 uint32_t lastFrame = 0, lastShot = 0, lastSpawn = 0, lastHit = 0;
 uint32_t dashUntil = 0, dashReady = 0, soundUntil = 0;
 bool invulnerable = false, dashing = false, dashCooling = false;
+
+// 20 x 13 cells, each 16 pixels, centered on the 480 x 320 display.
+constexpr int GRID_W = 20, GRID_H = 13, CELL = 16;
+constexpr int GRID_X = 80, GRID_Y = 56, GRID_SIZE = GRID_W * GRID_H;
+struct Cell { int8_t x, y; };
+Cell snake[GRID_SIZE], food;
+int snakeLength = 0, dx = 1, dy = 0;
+uint32_t snakeStepAt = 0;
+bool snakeWon = false;
 
 void sound(unsigned hz, uint32_t duration, uint32_t now) {
   ledcWriteTone(0, hz);
@@ -53,6 +64,47 @@ void resetGame(uint32_t now) {
   lastFrame = lastShot = lastSpawn = now;
   invulnerable = dashing = dashCooling = false;
   state = State::Playing;
+}
+bool occupied(int x, int y, int count) {
+  for (int i = 0; i < count; ++i)
+    if (snake[i].x == x && snake[i].y == y) return true;
+  return false;
+}
+void placeFood() {
+  // Select uniformly from free cells without an unbounded retry loop.
+  int target = random(GRID_SIZE - snakeLength);
+  for (int y = 0; y < GRID_H; ++y) for (int x = 0; x < GRID_W; ++x) {
+    if (!occupied(x, y, snakeLength) && target-- == 0) {
+      food = {(int8_t)x, (int8_t)y}; return;
+    }
+  }
+}
+void resetSnake(uint32_t now) {
+  snakeLength = 3; dx = 1; dy = 0; score = 0; snakeWon = false;
+  snake[0] = {10, 6}; snake[1] = {9, 6}; snake[2] = {8, 6};
+  placeFood(); snakeStepAt = now; state = State::Playing;
+}
+void updateSnake(uint32_t now) {
+  if (now - snakeStepAt < 160) return;
+  snakeStepAt = now;
+  float x = axis(analogRead(JOY_X), centerX), y = axis(analogRead(JOY_Y), centerY);
+  // Accept at most one turn per movement so a quick double turn cannot reverse.
+  if (fabsf(x) >= fabsf(y) && x != 0 && dx == 0) { dx = x > 0 ? 1 : -1; dy = 0; }
+  else if (fabsf(y) > fabsf(x) && y != 0 && dy == 0) { dy = y > 0 ? 1 : -1; dx = 0; }
+  int nx = snake[0].x + dx, ny = snake[0].y + dy;
+  bool grows = nx == food.x && ny == food.y;
+  if (nx < 0 || nx >= GRID_W || ny < 0 || ny >= GRID_H ||
+      occupied(nx, ny, snakeLength - (grows ? 0 : 1))) {
+    state = State::GameOver; sound(220, 180, now); return;
+  }
+  if (grows) ++snakeLength;
+  for (int i = snakeLength - 1; i > 0; --i) snake[i] = snake[i - 1];
+  snake[0] = {(int8_t)nx, (int8_t)ny};
+  if (grows) {
+    ++score; sound(1500, 70, now);
+    if (snakeLength == GRID_SIZE) { snakeWon = true; state = State::GameOver; }
+    else placeFood();
+  }
 }
 void shoot(uint32_t now) {
   if (now - lastShot < 160) return;
@@ -111,11 +163,28 @@ void render() {
     }
     strip.setTextColor(TFT_WHITE, BG);
     if (state == State::Title) {
-      strip.drawCentreString("SPACE SHOOTER", W / 2, 75 - top, 2);
-      strip.drawCentreString("JOYSTICK: MOVE", W / 2, 125 - top, 1);
-      strip.drawCentreString("A: FIRE   B OR STICK: DASH", W / 2, 145 - top, 1);
-      strip.drawCentreString("C: START / PAUSE", W / 2, 165 - top, 1);
-      strip.drawCentreString("PRESS C TO START", W / 2, 205 - top, 2);
+      strip.drawCentreString("SELECT GAME", W / 2, 60 - top, 2);
+      strip.drawCentreString(selectedGame == Game::Shooter ? "> SPACE SHOOTER <" : "SPACE SHOOTER", W / 2, 105 - top, 2);
+      strip.drawCentreString(selectedGame == Game::Snake ? "> SNAKE <" : "SNAKE", W / 2, 140 - top, 2);
+      strip.drawCentreString("B: SWITCH   C: START", W / 2, 200 - top, 2);
+      strip.drawCentreString("STICK: MOVE   C: PAUSE", W / 2, 230 - top, 1);
+    } else if (selectedGame == Game::Snake) {
+      char snakeHud[40];
+      snprintf(snakeHud, sizeof(snakeHud), "SNAKE    SCORE %d", score);
+      strip.drawString(snakeHud, 5, 5 - top, 1);
+      strip.drawRect(GRID_X - 1, GRID_Y - 1 - top, GRID_W * CELL + 2, GRID_H * CELL + 2, TFT_WHITE);
+      strip.fillRect(GRID_X + food.x * CELL + 3, GRID_Y + food.y * CELL + 3 - top, CELL - 6, CELL - 6, TFT_RED);
+      for (int i = 0; i < snakeLength; ++i)
+        strip.fillRect(GRID_X + snake[i].x * CELL + 1, GRID_Y + snake[i].y * CELL + 1 - top,
+                       CELL - 2, CELL - 2, i == 0 ? TFT_CYAN : TFT_GREEN);
+      if (state == State::Paused || state == State::GameOver) {
+        strip.fillRect(115, 125 - top, 250, 65, BG);
+        if (state == State::Paused) strip.drawCentreString("PAUSED - PRESS C", W / 2, 145 - top, 2);
+        else {
+          strip.drawCentreString(snakeWon ? "YOU WIN!" : "GAME OVER", W / 2, 130 - top, 2);
+          strip.drawCentreString("C: RETRY   B: MENU", W / 2, 160 - top, 2);
+        }
+      }
     } else {
       strip.drawString(hud, 5, 5 - top, 1);
       for (auto &s : shots) if (s.active) strip.fillRect((int)s.x - 2, (int)s.y - 6 - top, 4, 12, TFT_YELLOW);
@@ -132,7 +201,7 @@ void render() {
       if (state == State::Paused) strip.drawCentreString("PAUSED - PRESS C", W / 2, 145 - top, 2);
       if (state == State::GameOver) {
         strip.drawCentreString("GAME OVER", W / 2, 130 - top, 2);
-        strip.drawCentreString("PRESS C TO RESTART", W / 2, 160 - top, 2);
+        strip.drawCentreString("C: RETRY   B: MENU", W / 2, 160 - top, 2);
       }
     }
     strip.pushSprite(0, top);
@@ -159,12 +228,23 @@ void loop() {
   uint32_t now = millis();
   fire.update(now); bool d = dash.update(now); bool c = start.update(now); bool j = stick.update(now);
   if (soundUntil && reached(now, soundUntil)) { ledcWriteTone(0, 0); soundUntil = 0; }
-  if (c) {
-    if (state == State::Title || state == State::GameOver) resetGame(now);
-    else if (state == State::Playing) { state = State::Paused; ledcWriteTone(0, 0); soundUntil = 0; }
-    else { state = State::Playing; lastFrame = now; }
+  if (d && state == State::Title)
+    selectedGame = selectedGame == Game::Shooter ? Game::Snake : Game::Shooter;
+  else if (d && state == State::GameOver) {
+    state = State::Title; ledcWriteTone(0, 0); soundUntil = 0;
   }
-  if (state == State::Playing) updateGame(now, d || j);
+  if (c) {
+    if (state == State::Title || state == State::GameOver) {
+      if (selectedGame == Game::Snake) resetSnake(now);
+      else resetGame(now);
+    }
+    else if (state == State::Playing) { state = State::Paused; ledcWriteTone(0, 0); soundUntil = 0; }
+    else { state = State::Playing; lastFrame = snakeStepAt = now; }
+  }
+  if (state == State::Playing) {
+    if (selectedGame == Game::Snake) updateSnake(now);
+    else updateGame(now, d || j);
+  }
   static uint32_t lastRender = 0;
   if (now - lastRender >= 50) { lastRender = now; render(); }
   delay(1);
