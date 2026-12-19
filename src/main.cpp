@@ -30,7 +30,7 @@ struct Entity { float x, y; bool active; };
 Entity shots[MAX_SHOTS], enemies[MAX_ENEMIES];
 enum class State { Title, Playing, Paused, GameOver };
 State state = State::Title;
-enum class Game { Shooter, Snake };
+enum class Game { Shooter, Snake, Breakout };
 Game selectedGame = Game::Shooter;
 float playerX = 240, playerY = 260;
 int centerX = 2048, centerY = 2048, lives = 3, score = 0;
@@ -46,6 +46,17 @@ Cell snake[GRID_SIZE], food;
 int snakeLength = 0, dx = 1, dy = 0;
 uint32_t snakeStepAt = 0;
 bool snakeWon = false;
+
+constexpr int BRICK_ROWS = 4, BRICK_COLS = 10;
+constexpr int BRICK_X = 30, BRICK_Y = 46, BRICK_DX = 42, BRICK_DY = 20;
+constexpr int BRICK_W = 38, BRICK_H = 16, PADDLE_Y = 286, PADDLE_W = 72;
+constexpr int BALL_R = 5;
+bool bricks[BRICK_ROWS][BRICK_COLS];
+int bricksLeft = 0;
+float paddleX = W / 2, ballX = W / 2, ballY = PADDLE_Y - BALL_R - 1;
+float ballVx = 100, ballVy = -180;
+uint32_t ballLaunchAt = 0;
+bool breakoutWon = false;
 
 void sound(unsigned hz, uint32_t duration, uint32_t now) {
   ledcWriteTone(0, hz);
@@ -106,6 +117,59 @@ void updateSnake(uint32_t now) {
     else placeFood();
   }
 }
+void resetBall(uint32_t now) {
+  ballX = paddleX; ballY = PADDLE_Y - BALL_R - 1;
+  ballVx = random(2) ? 100.0f : -100.0f; ballVy = -180.0f;
+  ballLaunchAt = now + 1000;
+}
+void resetBreakout(uint32_t now) {
+  for (int row = 0; row < BRICK_ROWS; ++row)
+    for (int col = 0; col < BRICK_COLS; ++col) bricks[row][col] = true;
+  bricksLeft = BRICK_ROWS * BRICK_COLS;
+  paddleX = W / 2; score = 0; lives = 3; breakoutWon = false;
+  lastFrame = now; resetBall(now); state = State::Playing;
+}
+void updateBreakout(uint32_t now) {
+  float dt = min((uint32_t)(now - lastFrame), (uint32_t)80) / 1000.0f;
+  lastFrame = now;
+  paddleX = constrain(paddleX + axis(analogRead(JOY_X), centerX) * 280.0f * dt,
+                      PADDLE_W / 2.0f, W - PADDLE_W / 2.0f);
+  if (!reached(now, ballLaunchAt)) { ballX = paddleX; return; }
+  float previousX = ballX, previousY = ballY;
+  ballX += ballVx * dt; ballY += ballVy * dt;
+  if (ballX < BALL_R) { ballX = BALL_R; ballVx = fabsf(ballVx); }
+  if (ballX > W - BALL_R) { ballX = W - BALL_R; ballVx = -fabsf(ballVx); }
+  if (ballY < 25 + BALL_R) { ballY = 25 + BALL_R; ballVy = fabsf(ballVy); }
+  if (ballVy > 0 && previousY + BALL_R <= PADDLE_Y && ballY + BALL_R >= PADDLE_Y &&
+      ballX + BALL_R >= paddleX - PADDLE_W / 2 && ballX - BALL_R <= paddleX + PADDLE_W / 2) {
+    ballY = PADDLE_Y - BALL_R;
+    float hit = constrain((ballX - paddleX) / (PADDLE_W / 2.0f), -1.0f, 1.0f);
+    ballVx = hit * 170.0f; ballVy = -190.0f;
+    sound(900, 35, now);
+  }
+  if (ballY - BALL_R > H) {
+    --lives; sound(220, 160, now);
+    if (lives == 0) state = State::GameOver;
+    else resetBall(now);
+    return;
+  }
+  for (int row = 0; row < BRICK_ROWS; ++row) {
+    for (int col = 0; col < BRICK_COLS; ++col) {
+      if (!bricks[row][col]) continue;
+      int bx = BRICK_X + col * BRICK_DX, by = BRICK_Y + row * BRICK_DY;
+      if (ballX + BALL_R < bx || ballX - BALL_R > bx + BRICK_W ||
+          ballY + BALL_R < by || ballY - BALL_R > by + BRICK_H) continue;
+      bricks[row][col] = false; --bricksLeft; ++score;
+      if (previousY + BALL_R <= by) { ballY = by - BALL_R; ballVy = -fabsf(ballVy); }
+      else if (previousY - BALL_R >= by + BRICK_H) { ballY = by + BRICK_H + BALL_R; ballVy = fabsf(ballVy); }
+      else if (previousX < bx) { ballX = bx - BALL_R; ballVx = -fabsf(ballVx); }
+      else { ballX = bx + BRICK_W + BALL_R; ballVx = fabsf(ballVx); }
+      sound(1500, 45, now);
+      if (bricksLeft == 0) { breakoutWon = true; state = State::GameOver; }
+      return; // At most one brick per frame.
+    }
+  }
+}
 void shoot(uint32_t now) {
   if (now - lastShot < 160) return;
   for (auto &s : shots) if (!s.active) {
@@ -163,11 +227,12 @@ void render() {
     }
     strip.setTextColor(TFT_WHITE, BG);
     if (state == State::Title) {
-      strip.drawCentreString("SELECT GAME", W / 2, 60 - top, 2);
-      strip.drawCentreString(selectedGame == Game::Shooter ? "> SPACE SHOOTER <" : "SPACE SHOOTER", W / 2, 105 - top, 2);
-      strip.drawCentreString(selectedGame == Game::Snake ? "> SNAKE <" : "SNAKE", W / 2, 140 - top, 2);
-      strip.drawCentreString("B: SWITCH   C: START", W / 2, 200 - top, 2);
-      strip.drawCentreString("STICK: MOVE   C: PAUSE", W / 2, 230 - top, 1);
+      strip.drawCentreString("SELECT GAME", W / 2, 45 - top, 2);
+      strip.drawCentreString(selectedGame == Game::Shooter ? "> SPACE SHOOTER <" : "SPACE SHOOTER", W / 2, 88 - top, 2);
+      strip.drawCentreString(selectedGame == Game::Snake ? "> SNAKE <" : "SNAKE", W / 2, 123 - top, 2);
+      strip.drawCentreString(selectedGame == Game::Breakout ? "> BREAKOUT <" : "BREAKOUT", W / 2, 158 - top, 2);
+      strip.drawCentreString("B: SWITCH   C: START", W / 2, 215 - top, 2);
+      strip.drawCentreString("STICK: MOVE   C: PAUSE", W / 2, 245 - top, 1);
     } else if (selectedGame == Game::Snake) {
       char snakeHud[40];
       snprintf(snakeHud, sizeof(snakeHud), "SNAKE    SCORE %d", score);
@@ -183,6 +248,25 @@ void render() {
         else {
           strip.drawCentreString(snakeWon ? "YOU WIN!" : "GAME OVER", W / 2, 130 - top, 2);
           strip.drawCentreString("C: RETRY   B: MENU", W / 2, 160 - top, 2);
+        }
+      }
+    } else if (selectedGame == Game::Breakout) {
+      char breakoutHud[48];
+      snprintf(breakoutHud, sizeof(breakoutHud), "BREAKOUT   SCORE %d   LIVES %d", score, lives);
+      strip.drawString(breakoutHud, 5, 5 - top, 1);
+      const uint16_t colors[BRICK_ROWS] = {TFT_RED, TFT_ORANGE, TFT_YELLOW, TFT_CYAN};
+      for (int row = 0; row < BRICK_ROWS; ++row)
+        for (int col = 0; col < BRICK_COLS; ++col)
+          if (bricks[row][col]) strip.fillRect(BRICK_X + col * BRICK_DX, BRICK_Y + row * BRICK_DY - top,
+                                               BRICK_W, BRICK_H, colors[row]);
+      strip.fillRect((int)paddleX - PADDLE_W / 2, PADDLE_Y - top, PADDLE_W, 8, TFT_GREEN);
+      strip.fillCircle((int)ballX, (int)ballY - top, BALL_R, TFT_WHITE);
+      if (state == State::Paused || state == State::GameOver) {
+        strip.fillRect(115, 160 - top, 250, 65, BG);
+        if (state == State::Paused) strip.drawCentreString("PAUSED - PRESS C", W / 2, 180 - top, 2);
+        else {
+          strip.drawCentreString(breakoutWon ? "YOU WIN!" : "GAME OVER", W / 2, 165 - top, 2);
+          strip.drawCentreString("C: RETRY   B: MENU", W / 2, 195 - top, 2);
         }
       }
     } else {
@@ -228,14 +312,18 @@ void loop() {
   uint32_t now = millis();
   fire.update(now); bool d = dash.update(now); bool c = start.update(now); bool j = stick.update(now);
   if (soundUntil && reached(now, soundUntil)) { ledcWriteTone(0, 0); soundUntil = 0; }
-  if (d && state == State::Title)
-    selectedGame = selectedGame == Game::Shooter ? Game::Snake : Game::Shooter;
+  if (d && state == State::Title) {
+    if (selectedGame == Game::Shooter) selectedGame = Game::Snake;
+    else if (selectedGame == Game::Snake) selectedGame = Game::Breakout;
+    else selectedGame = Game::Shooter;
+  }
   else if (d && state == State::GameOver) {
     state = State::Title; ledcWriteTone(0, 0); soundUntil = 0;
   }
   if (c) {
     if (state == State::Title || state == State::GameOver) {
       if (selectedGame == Game::Snake) resetSnake(now);
+      else if (selectedGame == Game::Breakout) resetBreakout(now);
       else resetGame(now);
     }
     else if (state == State::Playing) { state = State::Paused; ledcWriteTone(0, 0); soundUntil = 0; }
@@ -243,6 +331,7 @@ void loop() {
   }
   if (state == State::Playing) {
     if (selectedGame == Game::Snake) updateSnake(now);
+    else if (selectedGame == Game::Breakout) updateBreakout(now);
     else updateGame(now, d || j);
   }
   static uint32_t lastRender = 0;
